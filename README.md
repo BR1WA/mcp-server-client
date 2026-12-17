@@ -1,48 +1,80 @@
 # Tool-calling assistant with Spring AI
 
-A Java prototype for exploring how a chat assistant can look up company information and use conversation history to answer follow-up questions. The client uses Spring AI tool callbacks and message memory. The server-side code defines three tools for a Model Context Protocol (MCP) integration.
+A Java 21 demo of a chat assistant that looks up company records through the Model Context Protocol (MCP). Two Spring Boot applications communicate over HTTP with server-sent events (SSE). You can run the tools and the full integration test locally without an API key, Docker or an IDE.
 
-**Project status** · The chat and tool components are available for review. The build and MCP connection are incomplete. [What remains to run it locally](#running-locally)
+**[MCP server](mcp-server/src/main/java/net/zouitni/mcpserver/ServerApplication.java)** · **[Tool definitions](mcp-server/src/main/java/net/zouitni/mcpserver/tools/StockExchangeService.java)** · **[Chat client](mcp-clit/src/main/java/net/zouitni/mcpclit/agents/AIAgent.java)** · **[Integration test](smoke.py)**
 
-## Example conversation
+## Verify the demo
 
-An illustrative exchange based on the sample records in the repository.
+Use JDK 21 and Maven 3.9. The first build downloads dependencies from Maven Central. Python 3.10+ is only needed for the smoke test, which uses the standard library.
 
-> **You** — What does Maroc Telecom do?<br>
-> **Assistant** — The sample directory lists Maroc Telecom in telecommunications.<br>
-> **You** — How many people work there?<br>
-> **Assistant** — The sample record lists 10,600 employees.
+```sh
+git clone https://github.com/BR1WA/mcp-server-client.git
+cd mcp-server-client
+mvn clean package
+python smoke.py
+```
 
-The second question leaves out the company name. The memory advisor supplies recent messages so the model can resolve “there” to Maroc Telecom. The employee count comes from the hard-coded company record.
+The test starts both Java applications on temporary loopback ports. It discovers and invokes all three tools over MCP. It then starts the chat client with a local model stub that requests a company lookup. The test checks that the result reaches the model, a follow-up retains context and a second session has separate history. It stops the processes when finished.
 
-## Follow a request through the code
+Expected results among the Spring logs:
 
-1. **[HTTP entry point](mcp-clit/src/main/java/net/zouitni/mcpclit/controllers/AIRestController.java)** — `GET /chat` accepts a `query` and passes it to `AIAgent.prompt()`.
-2. **[Chat client](mcp-clit/src/main/java/net/zouitni/mcpclit/agents/AIAgent.java)** — The system prompt directs the model to use the available tools. A `ToolCallbackProvider` supplies callbacks, and `MessageChatMemoryAdvisor` adds recent messages from `MessageWindowChatMemory`.
-3. **[Tool implementations](mcp-server/src/main/java/net/zouitni/mcpserver/tools/StockExchangeService.java)** — Spring AI’s `@Tool` annotation describes the Java methods that the MCP server will expose. The service uses in-memory data.
+```text
+PASS: MCP discovery and all three remote calls
+PASS: local model stub, MCP callback, memory and separate sessions
+```
 
-## Tool behaviour
+The stub uses scripted responses. This checks the integration without measuring a live model’s reasoning or tool selection.
 
-| Tool | Result | Edge case |
+## Try a tool directly
+
+After building, run the server in one terminal from the repository root.
+
+```sh
+java -jar mcp-server/target/mcp-server-1.0-SNAPSHOT.jar
+```
+
+Once the server starts on port 8877, run the client in a second terminal.
+
+```sh
+java -jar mcp-clit/target/mcp-clit-1.0-SNAPSHOT.jar
+```
+
+Open [the tool list](http://127.0.0.1:8086/tools) or use PowerShell to look up OCP.
+
+```powershell
+$base = 'http://127.0.0.1:8086'
+Invoke-RestMethod "$base/tools"
+$result = Invoke-RestMethod "$base/tools/getCompanyByName" -Method Post -ContentType 'application/json' -Body '{"companyName":"OCP"}'
+$result.content.text
+```
+
+The [HTTP client](mcp-clit/src/main/java/net/zouitni/mcpclit/controllers/ToolController.java) forwards calls to the MCP server. Both applications bind to localhost. Use Ctrl+C in each terminal to stop them.
+
+| Tool | JSON input | Behaviour |
 | --- | --- | --- |
-| `getAllCompanies()` | Lists Maroc Telecom and OCP | The directory contains only these two records. |
-| `getCompanyByName(companyName)` | Returns a single company record | Matching is case-sensitive. An unknown name raises an exception. |
-| `getStockByCompany(companyName)` | Returns the supplied name, today’s date and a randomly generated price | The tool accepts any name. A returned price does not confirm that a company exists. |
+| `getAllCompanies` | `{}` | Lists Maroc Telecom and OCP. |
+| `getCompanyByName` | `{"companyName":"OCP"}` | Exact, case-sensitive lookup. Unknown names raise an error. |
+| `getStockByCompany` | `{"companyName":"OCP"}` | Generates a random price for any supplied name. |
 
-All prices are simulated. There is no live market feed.
+All company records are sample data. Prices are simulated, so a price cannot establish that a company exists.
 
-## Running locally
+## Optional chat with a live model
 
-The root [Maven build](pom.xml) targets Java 22 and currently compiles only the [starter program](src/main/java/org/example/Main.java). It does not include `mcp-clit` or `mcp-server`. A fresh clone cannot yet start the assistant.
+Keep the server running and stop the default client. Set `OPENAI_API_KEY` in the client environment using your secret manager. Optionally set `OPENAI_MODEL` to a model that supports tool calling. The default is `gpt-4o-mini`. This mode sends prompts and tool results to OpenAI and can incur API charges.
 
-Three pieces remain before the example can run locally.
+```sh
+java -jar mcp-clit/target/mcp-clit-1.0-SNAPSHOT.jar --spring.profiles.active=chat
+```
 
-- Spring Boot entry points and build files for both modules, with compatible Spring AI dependencies.
-- MCP server registration for the tools and a matching client transport configuration.
-- A chat model provider and local configuration for any required credentials.
+In PowerShell, reuse the session cookie to ask a follow-up question.
 
-## First integration tests to add
+```powershell
+$chat = 'http://127.0.0.1:8086/chat'
+Invoke-RestMethod $chat -Method Post -ContentType 'text/plain' -Body 'What does Maroc Telecom do?' -SessionVariable conversation
+Invoke-RestMethod $chat -Method Post -ContentType 'text/plain' -Body 'How many employees does it have?' -WebSession $conversation
+```
 
-- Ask the two questions above in one conversation and check that the second answer uses the correct employee count.
-- Start a separate conversation and verify that the previous company name stays private. The current controller does not supply a conversation ID.
-- Ask about an unknown company and verify that the assistant reports the failed lookup without inventing a company profile or treating a simulated price as evidence.
+The sample record lists 10,600 employees. The [chat endpoint](mcp-clit/src/main/java/net/zouitni/mcpclit/controllers/AIRestController.java) uses the HTTP session ID to separate conversations. Spring AI keeps a window of messages in memory. Restarting the client clears that history.
+
+This is a local demo with no authentication. Keep the ports private and use sample queries.
